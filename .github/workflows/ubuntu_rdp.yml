@@ -1,175 +1,176 @@
 
-name: Ubuntu Cloud RDP
+name: Ubuntu Cloud RDP + Tailscale Exit Node
 
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  build:
+  rdp:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
 
     steps:
-
-      # 1. Install XFCE Desktop and Configure XRDP
-      - name: 1. Setup Linux Desktop and RDP
+      # 1. Install XFCE, XRDP and configure the RDP user
+      - name: Install Desktop and Configure RDP
         env:
           RDP_USERNAME: ${{ secrets.RDP_USERNAME }}
           RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
           set -e
 
+          if [ -z "$RDP_USERNAME" ] || [ -z "$RDP_PASSWORD" ]; then
+            echo "ERROR: RDP_USERNAME or RDP_PASSWORD secret is missing."
+            exit 1
+          fi
+
           sudo apt-get update
 
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
             xfce4 \
             xfce4-goodies \
+            xfce4-session \
             xrdp \
             xorgxrdp \
-            dbus-x11
+            dbus \
+            dbus-x11 \
+            dbus-daemon \
+            x11-xserver-utils
 
-          # Validate credentials
-          if [ -z "$RDP_USERNAME" ] || [ -z "$RDP_PASSWORD" ]; then
-            echo "ERROR: RDP credentials are missing!"
-            exit 1
-          fi
-
-          # Create RDP user
+          # Create RDP user if it does not exist
           if ! id "$RDP_USERNAME" >/dev/null 2>&1; then
-            sudo useradd --create-home --shell /bin/bash "$RDP_USERNAME"
+            sudo useradd -m -s /bin/bash "$RDP_USERNAME"
           fi
 
-          # Set password
-          printf '%s:%s\n' "$RDP_USERNAME" "$RDP_PASSWORD" | sudo chpasswd
+          # Set RDP password
+          echo "$RDP_USERNAME:$RDP_PASSWORD" | sudo chpasswd
 
           # Configure XFCE session
-          echo "startxfce4" | sudo tee "/home/$RDP_USERNAME/.xsession" >/dev/null
+          sudo tee "/home/$RDP_USERNAME/.xsession" > /dev/null <<'EOF'
+          #!/bin/sh
+          unset DBUS_SESSION_BUS_ADDRESS
+          unset XDG_RUNTIME_DIR
+          exec dbus-run-session -- startxfce4
+          EOF
 
           sudo chown "$RDP_USERNAME:$RDP_USERNAME" \
             "/home/$RDP_USERNAME/.xsession"
 
-          # Enable required group
-          sudo usermod -aG ssl-cert "$RDP_USERNAME"
+          sudo chmod +x "/home/$RDP_USERNAME/.xsession"
 
-          # Enable XRDP
+          # Allow XRDP to access SSL certificates
+          sudo adduser xrdp ssl-cert || true
+
+          # Enable and restart XRDP
           sudo systemctl enable xrdp
           sudo systemctl restart xrdp
 
-          sleep 3
+          echo "XFCE and XRDP configured successfully."
 
-          if ! systemctl is-active --quiet xrdp; then
-            echo "ERROR: XRDP failed!"
-            sudo journalctl -u xrdp --no-pager -n 50
-            exit 1
-          fi
-
-          echo "XFCE and XRDP are ready!"
-
-      # 2. Enable IPv4 and IPv6 Forwarding
-      - name: 2. Enable IP Forwarding
+      # 2. Enable IP forwarding for Exit Node
+      - name: Enable IP Forwarding
         run: |
           set -e
 
-          sudo tee /etc/sysctl.d/99-tailscale.conf >/dev/null <<EOF
+          sudo tee /etc/sysctl.d/99-tailscale.conf > /dev/null <<'EOF'
           net.ipv4.ip_forward = 1
           net.ipv6.conf.all.forwarding = 1
           EOF
 
           sudo sysctl --system
 
-          echo "IP Forwarding enabled!"
-
-      # 3. Optimize Linux UDP Forwarding
-      - name: 3. Optimize Network Performance
+      # 3. Optimize Linux UDP forwarding
+      - name: Optimize UDP Performance
         run: |
           set -e
 
           sudo apt-get install -y ethtool
 
-          echo "Kernel version:"
-          uname -r
-
-          # Detect interfaces used for internet traffic
           NETDEVS=$(
-            (ip -4 -o route get 8.8.8.8 2>/dev/null || true
-             ip -6 -o route get 2001:4860:4860::8888 2>/dev/null || true) |
+            (ip -4 -o route get 8.8.8.8; \
+             ip -6 -o route get 2001:4860:4860::8888) 2>/dev/null |
               awk '{
                 for (i = 1; i < NF; i++)
                   if ($i == "dev") print $(i + 1)
-              }' | sort -u
+              }' |
+              sort -u
           )
 
-          if [ -z "$NETDEVS" ]; then
-            echo "WARNING: No network interfaces found!"
-          else
-            for NETDEV in $NETDEVS; do
-              echo "Optimizing: $NETDEV"
+          echo "Detected network interfaces:"
+          echo "$NETDEVS"
 
-              sudo ethtool -K "$NETDEV" \
-                rx-udp-gro-forwarding on \
-                rx-gro-list off || \
-                echo "WARNING: Optimization unsupported on $NETDEV"
-            done
-          fi
+          for NETDEV in $NETDEVS; do
+            echo "Optimizing $NETDEV"
 
-          echo "Network optimization completed!"
+            sudo ethtool -K "$NETDEV" \
+              rx-udp-gro-forwarding on \
+              rx-gro-list off || \
+              echo "Some offload settings are unsupported on $NETDEV"
+          done
 
-      # 4. Install and Configure Tailscale
-      - name: 4. Setup Tailscale Exit Node
+      # 4. Install and connect Tailscale
+      - name: Setup Tailscale Exit Node
         env:
           TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+          RDP_USERNAME: ${{ secrets.RDP_USERNAME }}
         run: |
           set -e
 
           if [ -z "$TAILSCALE_AUTHKEY" ]; then
-            echo "ERROR: Tailscale Auth Key is missing!"
+            echo "ERROR: TAILSCALE_AUTHKEY secret is missing."
             exit 1
           fi
 
           # Install Tailscale
           curl -fsSL https://tailscale.com/install.sh | sh
 
-          # Connect as Exit Node
+          sudo systemctl enable --now tailscaled
+
+          # Connect and advertise Exit Node
           sudo tailscale up \
             --authkey="$TAILSCALE_AUTHKEY" \
             --hostname="github-linux-rdp" \
             --advertise-exit-node
 
-          sleep 8
+          sleep 5
 
           # Get Tailscale IPv4
-          TS_IP=$(sudo tailscale ip -4)
+          TS_IP=$(sudo tailscale ip -4 | head -n 1)
 
-          echo ""
-          echo "=================================================="
-          echo "       >>> LINUX RDP SERVER IS READY! <<<"
-          echo "=================================================="
+          echo "=========================================="
+          echo "       UBUNTU RDP SERVER IS READY"
+          echo "=========================================="
           echo "Tailscale IP : $TS_IP"
           echo "RDP Username : $RDP_USERNAME"
-          echo "RDP Password : Stored in GitHub Secrets"
           echo "RDP Port     : 3389"
-          echo "Exit Node    : Advertised"
-          echo "=================================================="
+          echo "=========================================="
+          echo "RDP Password is stored in GitHub Secrets."
+          echo "=========================================="
 
-          # Check Tailscale status
           echo ""
           echo "Tailscale Status:"
           sudo tailscale status
 
-          # Check network connectivity
           echo ""
           echo "Network Check:"
           sudo tailscale netcheck
 
-          # Check XRDP
           echo ""
           echo "XRDP Status:"
-          sudo systemctl status xrdp --no-pager
+          sudo systemctl status xrdp --no-pager || true
 
-      # 5. Keep Server Alive (6 Hours)
-      - name: 5. Keep Server Alive
+          echo ""
+          echo "XRDP Listening Ports:"
+          sudo ss -lntp | grep 3389 || true
+
+      # 5. Keep the runner alive
+      - name: Keep Server Alive
         run: |
-          for i in $(seq 1 360); do
+          echo "RDP server is running."
+          echo "The GitHub Actions runner will remain active until timeout."
+
+          while true; do
             sleep 60
-            echo "[$i/360] Server running..."
           done

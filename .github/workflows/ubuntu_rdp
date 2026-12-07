@@ -1,0 +1,133 @@
+
+name: Ubuntu Cloud RDP
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      # 1. Install XFCE Desktop and Configure RDP
+      - name: 1. Setup Linux Desktop and RDP
+        env:
+          RDP_USERNAME: ${{ secrets.RDP_USERNAME }}
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          set -e
+
+          sudo apt-get update
+
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            xfce4 \
+            xfce4-goodies \
+            xrdp \
+            xorgxrdp \
+            dbus-x11
+
+          # Validate credentials
+          if [ -z "$RDP_USERNAME" ] || [ -z "$RDP_PASSWORD" ]; then
+            echo "ERROR: RDP credentials are missing!"
+            exit 1
+          fi
+
+          # Create RDP user
+          if ! id "$RDP_USERNAME" >/dev/null 2>&1; then
+            sudo useradd --create-home --shell /bin/bash "$RDP_USERNAME"
+          fi
+
+          # Set password
+          printf '%s:%s\n' "$RDP_USERNAME" "$RDP_PASSWORD" | sudo chpasswd
+
+          # Configure XFCE session
+          echo "startxfce4" | sudo tee "/home/$RDP_USERNAME/.xsession"
+
+          sudo chown "$RDP_USERNAME:$RDP_USERNAME" "/home/$RDP_USERNAME/.xsession"
+
+          # Add user to required groups
+          sudo usermod -aG ssl-cert "$RDP_USERNAME"
+
+          # Enable and start XRDP
+          sudo systemctl enable xrdp
+          sudo systemctl restart xrdp
+
+          sleep 3
+
+          if ! systemctl is-active --quiet xrdp; then
+            echo "ERROR: XRDP failed to start!"
+            sudo journalctl -u xrdp --no-pager -n 50
+            exit 1
+          fi
+
+          echo "XFCE Desktop and XRDP are ready!"
+
+      # 2. Enable Linux IP Forwarding
+      - name: 2. Enable IP Forwarding
+        run: |
+          set -e
+
+          sudo tee /etc/sysctl.d/99-tailscale.conf > /dev/null <<EOF
+          net.ipv4.ip_forward = 1
+          net.ipv6.conf.all.forwarding = 1
+          EOF
+
+          sudo sysctl --system
+
+          echo "IP Forwarding enabled!"
+
+      # 3. Install and Connect Tailscale
+      - name: 3. Install and Configure Tailscale Exit Node
+        env:
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          set -e
+
+          if [ -z "$TAILSCALE_AUTHKEY" ]; then
+            echo "ERROR: Tailscale Auth Key is missing!"
+            exit 1
+          fi
+
+          # Install Tailscale
+          curl -fsSL https://tailscale.com/install.sh | sh
+
+          # Connect and advertise Exit Node
+          sudo tailscale up \
+            --authkey="$TAILSCALE_AUTHKEY" \
+            --hostname="github-linux-rdp" \
+            --advertise-exit-node
+
+          sleep 8
+
+          # Get Tailscale IP
+          TS_IP=$(sudo tailscale ip -4)
+
+          echo ""
+          echo "=================================================="
+          echo "       >>> LINUX RDP SERVER IS READY! <<<"
+          echo "=================================================="
+          echo "Tailscale IP : $TS_IP"
+          echo "RDP Username : $RDP_USERNAME"
+          echo "RDP Password : Stored in GitHub Secrets"
+          echo "RDP Port     : 3389"
+          echo ""
+          echo "Connect using Microsoft Remote Desktop."
+          echo "=================================================="
+
+          # Check Tailscale status
+          echo ""
+          echo "Tailscale Status:"
+          sudo tailscale status
+
+          echo ""
+          echo "Network Check:"
+          sudo tailscale netcheck
+
+      # 4. Keep Server Alive (6 Hours)
+      - name: 4. Keep Server Alive
+        run: |
+          for i in $(seq 1 360); do
+            sleep 60
+            echo "[$i/360] Server running..."
+          done

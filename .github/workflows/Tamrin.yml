@@ -1,5 +1,5 @@
 
-name: Ubuntu Forensics RDP Lab
+name: Ubuntu Forensics SSH Lab
 
 on:
   workflow_dispatch:
@@ -8,128 +8,137 @@ permissions:
   contents: read
 
 jobs:
-  desktop:
+  forensics-lab:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
 
     steps:
 
-      # 1. Install XFCE Desktop and XRDP
-      - name: Install Desktop Environment
+      # 1. Update Ubuntu and install base tools
+      - name: Install Forensics Tools
         run: |
           set -e
 
           sudo apt-get update
+          sudo apt-get install -y software-properties-common
+          sudo add-apt-repository -y universe
+          sudo apt-get update
 
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            xfce4 \
-            xfce4-terminal \
-            xfce4-goodies \
-            xrdp \
-            xorgxrdp \
-            xserver-xorg-core \
-            dbus-x11 \
-            dbus-daemon \
-            xauth \
-            x11-xserver-utils \
-            openssl \
+            openssh-server \
             curl \
             wget \
             git \
             nano \
             vim \
             htop \
+            tmux \
             unzip \
             p7zip-full \
+            coreutils \
+            util-linux \
             parted \
+            fdisk \
+            gdisk \
             dosfstools \
             mtools \
+            exfatprogs \
+            ntfs-3g \
+            xfsprogs \
+            btrfs-progs \
             sleuthkit \
             testdisk \
             gddrescue \
-            coreutils \
-            util-linux
+            smartmontools \
+            nvme-cli \
+            hdparm \
+            usbutils \
+            sg3-utils \
+            lvm2 \
+            mdadm \
+            cryptsetup \
+            xxd \
+            python3 \
+            python3-pip \
+            jq \
+            rsync \
+            qemu-utils
 
-          echo "Desktop and forensic tools installed."
+          # Install additional forensic acquisition tools when available
+          for pkg in dcfldd dc3dd ewf-tools afflib-tools hashdeep; do
+            if apt-cache show "$pkg" >/dev/null 2>&1; then
+              sudo apt-get install -y "$pkg" || \
+                echo "Could not install optional package: $pkg"
+            else
+              echo "Package not available: $pkg"
+            fi
+          done
 
-      # 2. Create dedicated desktop user
-      - name: Configure Desktop User
+          echo "Forensic tools installation completed."
+
+      # 2. Create forensic user
+      - name: Configure SSH User
         env:
-          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+          SSH_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
           set -e
 
-          if [ -z "$RDP_PASSWORD" ]; then
+          if [ -z "$SSH_PASSWORD" ]; then
             echo "RDP_PASSWORD secret is missing."
             exit 1
           fi
 
-          sudo useradd -m -s /bin/bash forensic
+          if ! id forensic >/dev/null 2>&1; then
+            sudo useradd -m -s /bin/bash forensic
+          fi
 
-          echo "forensic:$RDP_PASSWORD" | sudo chpasswd
+          echo "forensic:$SSH_PASSWORD" | sudo chpasswd
 
           sudo usermod -aG sudo forensic
-          sudo usermod -aG ssl-cert forensic
 
-          echo "Desktop user created."
+          # Allow sudo without password
+          echo "forensic ALL=(ALL:ALL) NOPASSWD:ALL" | \
+            sudo tee /etc/sudoers.d/forensic
 
-      # 3. Fix XRDP XFCE session and Failsafe
-      - name: Configure XRDP Session
-        run: |
-          set -e
+          sudo chmod 440 /etc/sudoers.d/forensic
 
-          # Configure the session for XFCE
-          sudo tee /etc/xrdp/startwm.sh > /dev/null <<'EOF'
-          #!/bin/sh
-
-          unset DBUS_SESSION_BUS_ADDRESS
-          unset SESSION_MANAGER
-
-          exec dbus-run-session -- startxfce4
-          EOF
-
-          sudo chmod 755 /etc/xrdp/startwm.sh
-
-          # Configure user session
-          sudo -u forensic bash -c 'cat > ~/.xsession <<EOF
-          #!/bin/sh
-          unset DBUS_SESSION_BUS_ADDRESS
-          unset SESSION_MANAGER
-          exec dbus-run-session -- startxfce4
-          EOF'
-
-          sudo chmod 755 /home/forensic/.xsession
-
-          # Remove potentially broken old session files
-          sudo rm -f \
-            /home/forensic/.Xauthority \
-            /home/forensic/.ICEauthority \
-            /home/forensic/.xsession-errors
-
+          sudo mkdir -p /home/forensic/Forensics-Lab
           sudo chown -R forensic:forensic /home/forensic
 
-          # Ensure XRDP can access its TLS certificate
-          sudo adduser xrdp ssl-cert || true
+          echo "Forensic user configured."
 
-          echo "XFCE session configured."
-
-      # 4. Configure XRDP
-      - name: Start XRDP Service
+      # 3. Configure SSH
+      - name: Configure OpenSSH Server
         run: |
           set -e
 
-          sudo systemctl enable xrdp
-          sudo systemctl restart xrdp
+          sudo mkdir -p /run/sshd
 
-          sleep 3
+          sudo tee /etc/ssh/sshd_config.d/99-forensics.conf > /dev/null <<'EOF'
+          Port 22
+          AddressFamily any
+          PermitRootLogin no
+          PubkeyAuthentication yes
+          PasswordAuthentication yes
+          KbdInteractiveAuthentication no
+          UsePAM yes
+          AllowUsers forensic
+          X11Forwarding no
+          EOF
 
-          sudo systemctl is-active xrdp
-          sudo systemctl is-active xrdp-sesman
+          sudo sshd -t
 
-          echo "XRDP is running."
+          sudo systemctl enable ssh
+          sudo systemctl restart ssh
 
-      # 5. Install and connect Tailscale
-      - name: Setup Private RDP Network
+          sleep 2
+
+          sudo systemctl is-active ssh
+
+          echo "SSH server is ready."
+
+      # 4. Setup Tailscale
+      - name: Setup Private SSH Network
         env:
           TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
         run: |
@@ -146,7 +155,7 @@ jobs:
 
           sudo tailscale up \
             --authkey="$TAILSCALE_AUTHKEY" \
-            --hostname="github-forensic-lab" \
+            --hostname="ubuntu-forensics-ssh" \
             --accept-dns=false
 
           sleep 5
@@ -154,88 +163,112 @@ jobs:
           TS_IP=$(sudo tailscale ip -4 | head -n 1)
 
           echo "===================================="
-          echo "       UBUNTU RDP IS READY"
+          echo "   UBUNTU FORENSICS SSH IS READY"
           echo "===================================="
           echo "Tailscale IP: $TS_IP"
-          echo "RDP Port: 3389"
+          echo "SSH Port: 22"
           echo "Username: forensic"
           echo "Password: GitHub Secret RDP_PASSWORD"
           echo "===================================="
 
-          echo "===== TAILSCALE STATUS ====="
+          echo "Connect using:"
+          echo "ssh forensic@$TS_IP"
+
+          echo "===================================="
           sudo tailscale status
 
-      # 6. Prepare forensic laboratory
+      # 5. Prepare forensic laboratory
       - name: Prepare Forensics Lab
         run: |
           set -e
 
           LAB="/home/forensic/Forensics-Lab"
 
-          sudo mkdir -p "$LAB"
+          sudo mkdir -p "$LAB"/{images,segments,reports,tools}
 
-          # Source disk: 120 MB
+          # Virtual source disk: 120 MB
           sudo truncate -s 120M "$LAB/source-disk.img"
 
-          # Target disk: 512 MB
+          # Virtual target disk: 512 MB
           sudo truncate -s 512M "$LAB/target-disk.img"
 
           sudo chown -R forensic:forensic "$LAB"
 
-          echo "Forensic lab created:"
+          echo "===================================="
+          echo "       FORENSIC LAB STORAGE"
+          echo "===================================="
+
           ls -lh "$LAB"
 
-      # 7. Check RDP and desktop
-      - name: Verify RDP
+          echo "===================================="
+          echo "Virtual disks created successfully."
+
+      # 6. Verify installed tools
+      - name: Verify Forensics Environment
         run: |
           set -e
 
-          echo "===== XRDP STATUS ====="
-          sudo systemctl status xrdp --no-pager
+          echo "===== SSH ====="
+          sudo systemctl status ssh --no-pager
 
-          echo "===== LISTENING PORTS ====="
-          sudo ss -lntp | grep 3389
+          echo "===== STORAGE TOOLS ====="
+          for tool in \
+            dd split md5sum sha1sum sha256sum \
+            fdisk sfdisk parted gdisk \
+            mkfs.fat fsck.fat losetup \
+            mount umount lsblk blkid \
+            dcfldd dc3dd ewfacquire ewfverify \
+            affinfo affconvert \
+            testdisk photorec \
+            ddrescue mmls fls \
+            smartctl hdparm
+          do
+            if command -v "$tool" >/dev/null 2>&1; then
+              echo "[OK] $tool"
+            else
+              echo "[NOT INSTALLED] $tool"
+            fi
+          done
 
-          echo "===== XFCE ====="
-          which startxfce4
+          echo "===== STORAGE DEVICES ====="
+          lsblk
 
-          echo "===== DBUS ====="
-          which dbus-run-session
+          echo "===== DISK SPACE ====="
+          df -h
 
-          echo "===== DISK TOOLS ====="
-          which dd
-          which split
-          which md5sum
-          which mkfs.vfat
-          which losetup
+          echo "===== SSH PORT ====="
+          sudo ss -lntp | grep ':22'
 
-          echo "All checks completed."
+          echo "===== TAILSCALE ====="
+          sudo tailscale status
 
-      # 8. Keep the environment alive
-      - name: Keep RDP Session Available
+          echo "Environment verification completed."
+
+      # 7. Keep environment alive
+      - name: Keep SSH Session Available
         if: success()
         run: |
           echo "===================================="
-          echo " Ubuntu Forensics Desktop is online"
-          echo " Connect using Microsoft RD Client"
+          echo " Ubuntu Forensics Lab is ONLINE"
+          echo " Connect through Tailscale SSH"
           echo "===================================="
 
           while true; do
             sleep 60
           done
 
-      # 9. Diagnostic logs if an error occurs
-      - name: Collect XRDP Diagnostics
+      # 8. Diagnostic logs
+      - name: Collect Diagnostics
         if: failure()
         run: |
-          echo "===== XRDP ====="
-          sudo journalctl -u xrdp -n 100 --no-pager || true
-
-          echo "===== XRDP SESMAN ====="
-          sudo journalctl -u xrdp-sesman -n 100 --no-pager || true
+          echo "===== SSH LOGS ====="
+          sudo journalctl -u ssh -n 100 --no-pager || true
 
           echo "===== TAILSCALE ====="
           sudo tailscale status || true
 
           echo "===== LISTENING PORTS ====="
           sudo ss -lntp || true
+
+          echo "===== DISK STATUS ====="
+          lsblk || true

@@ -1,0 +1,241 @@
+
+name: Ubuntu Forensics RDP Lab
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+
+      # 1. Install XFCE Desktop and XRDP
+      - name: Install Desktop Environment
+        run: |
+          set -e
+
+          sudo apt-get update
+
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            xfce4 \
+            xfce4-terminal \
+            xfce4-goodies \
+            xrdp \
+            xorgxrdp \
+            xserver-xorg-core \
+            dbus-x11 \
+            dbus-daemon \
+            xauth \
+            x11-xserver-utils \
+            openssl \
+            curl \
+            wget \
+            git \
+            nano \
+            vim \
+            htop \
+            unzip \
+            p7zip-full \
+            parted \
+            dosfstools \
+            mtools \
+            sleuthkit \
+            testdisk \
+            gddrescue \
+            coreutils \
+            util-linux
+
+          echo "Desktop and forensic tools installed."
+
+      # 2. Create dedicated desktop user
+      - name: Configure Desktop User
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          set -e
+
+          if [ -z "$RDP_PASSWORD" ]; then
+            echo "RDP_PASSWORD secret is missing."
+            exit 1
+          fi
+
+          sudo useradd -m -s /bin/bash forensic
+
+          echo "forensic:$RDP_PASSWORD" | sudo chpasswd
+
+          sudo usermod -aG sudo forensic
+          sudo usermod -aG ssl-cert forensic
+
+          echo "Desktop user created."
+
+      # 3. Fix XRDP XFCE session and Failsafe
+      - name: Configure XRDP Session
+        run: |
+          set -e
+
+          # Configure the session for XFCE
+          sudo tee /etc/xrdp/startwm.sh > /dev/null <<'EOF'
+          #!/bin/sh
+
+          unset DBUS_SESSION_BUS_ADDRESS
+          unset SESSION_MANAGER
+
+          exec dbus-run-session -- startxfce4
+          EOF
+
+          sudo chmod 755 /etc/xrdp/startwm.sh
+
+          # Configure user session
+          sudo -u forensic bash -c 'cat > ~/.xsession <<EOF
+          #!/bin/sh
+          unset DBUS_SESSION_BUS_ADDRESS
+          unset SESSION_MANAGER
+          exec dbus-run-session -- startxfce4
+          EOF'
+
+          sudo chmod 755 /home/forensic/.xsession
+
+          # Remove potentially broken old session files
+          sudo rm -f \
+            /home/forensic/.Xauthority \
+            /home/forensic/.ICEauthority \
+            /home/forensic/.xsession-errors
+
+          sudo chown -R forensic:forensic /home/forensic
+
+          # Ensure XRDP can access its TLS certificate
+          sudo adduser xrdp ssl-cert || true
+
+          echo "XFCE session configured."
+
+      # 4. Configure XRDP
+      - name: Start XRDP Service
+        run: |
+          set -e
+
+          sudo systemctl enable xrdp
+          sudo systemctl restart xrdp
+
+          sleep 3
+
+          sudo systemctl is-active xrdp
+          sudo systemctl is-active xrdp-sesman
+
+          echo "XRDP is running."
+
+      # 5. Install and connect Tailscale
+      - name: Setup Private RDP Network
+        env:
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          set -e
+
+          if [ -z "$TAILSCALE_AUTHKEY" ]; then
+            echo "TAILSCALE_AUTHKEY secret is missing."
+            exit 1
+          fi
+
+          curl -fsSL https://tailscale.com/install.sh | sh
+
+          sudo systemctl enable --now tailscaled
+
+          sudo tailscale up \
+            --authkey="$TAILSCALE_AUTHKEY" \
+            --hostname="github-forensic-lab" \
+            --accept-dns=false
+
+          sleep 5
+
+          TS_IP=$(sudo tailscale ip -4 | head -n 1)
+
+          echo "===================================="
+          echo "       UBUNTU RDP IS READY"
+          echo "===================================="
+          echo "Tailscale IP: $TS_IP"
+          echo "RDP Port: 3389"
+          echo "Username: forensic"
+          echo "Password: GitHub Secret RDP_PASSWORD"
+          echo "===================================="
+
+          echo "===== TAILSCALE STATUS ====="
+          sudo tailscale status
+
+      # 6. Prepare forensic laboratory
+      - name: Prepare Forensics Lab
+        run: |
+          set -e
+
+          LAB="/home/forensic/Forensics-Lab"
+
+          sudo mkdir -p "$LAB"
+
+          # Source disk: 120 MB
+          sudo truncate -s 120M "$LAB/source-disk.img"
+
+          # Target disk: 512 MB
+          sudo truncate -s 512M "$LAB/target-disk.img"
+
+          sudo chown -R forensic:forensic "$LAB"
+
+          echo "Forensic lab created:"
+          ls -lh "$LAB"
+
+      # 7. Check RDP and desktop
+      - name: Verify RDP
+        run: |
+          set -e
+
+          echo "===== XRDP STATUS ====="
+          sudo systemctl status xrdp --no-pager
+
+          echo "===== LISTENING PORTS ====="
+          sudo ss -lntp | grep 3389
+
+          echo "===== XFCE ====="
+          which startxfce4
+
+          echo "===== DBUS ====="
+          which dbus-run-session
+
+          echo "===== DISK TOOLS ====="
+          which dd
+          which split
+          which md5sum
+          which mkfs.vfat
+          which losetup
+
+          echo "All checks completed."
+
+      # 8. Keep the environment alive
+      - name: Keep RDP Session Available
+        if: success()
+        run: |
+          echo "===================================="
+          echo " Ubuntu Forensics Desktop is online"
+          echo " Connect using Microsoft RD Client"
+          echo "===================================="
+
+          while true; do
+            sleep 60
+          done
+
+      # 9. Diagnostic logs if an error occurs
+      - name: Collect XRDP Diagnostics
+        if: failure()
+        run: |
+          echo "===== XRDP ====="
+          sudo journalctl -u xrdp -n 100 --no-pager || true
+
+          echo "===== XRDP SESMAN ====="
+          sudo journalctl -u xrdp-sesman -n 100 --no-pager || true
+
+          echo "===== TAILSCALE ====="
+          sudo tailscale status || true
+
+          echo "===== LISTENING PORTS ====="
+          sudo ss -lntp || true
